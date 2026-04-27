@@ -128,6 +128,10 @@ public final class AnalyzeSaturationMutagenesis extends GATKTool {
             shortName = StandardArgumentDefinitions.OUTPUT_SHORT_NAME)
     private static String outputFilePrefix;
 
+    @Argument(doc = "use legacy single-letter amino acid HGVS output instead of compliant three-letter format " +
+            "(deprecated: for backward compatibility with existing pipelines only)", fullName = "legacy-hgvs-output")
+    static boolean legacyHgvsOutput = false;
+
     @Argument(doc = "paired mode evaluation of variants (combine mates, when possible)", fullName = "paired-mode")
     private static boolean pairedMode = true;
 
@@ -372,15 +376,24 @@ public final class AnalyzeSaturationMutagenesis extends GATKTool {
         CodonVariationGroup codonVariationGroup = null;
         for ( final CodonVariation variation : codonVariations ) {
             if ( codonVariationGroup == null ) {
-                if ( !isSynonymous(variation, refCodonValues) ) {
+                if ( isSynonymous(variation, refCodonValues) ) {
+                    if ( !legacyHgvsOutput ) {
+                        writer.write(sep); sep = ";";
+                        writer.write(silentHGVS(variation.getCodonId(), refCodonValues));
+                    }
+                } else {
                     codonVariationGroup = new CodonVariationGroup(refCodonValues, variation);
                 }
             } else if ( !codonVariationGroup.addVariation(variation) ) {
-                writer.write(sep);
-                sep = ";";
+                writer.write(sep); sep = ";";
                 writer.write(codonVariationGroup.asHGVSString());
                 codonVariationGroup = null;
-                if ( !isSynonymous(variation, refCodonValues) ) {
+                if ( isSynonymous(variation, refCodonValues) ) {
+                    if ( !legacyHgvsOutput ) {
+                        writer.write(sep); sep = ";";
+                        writer.write(silentHGVS(variation.getCodonId(), refCodonValues));
+                    }
+                } else {
                     codonVariationGroup = new CodonVariationGroup(refCodonValues, variation);
                 }
             }
@@ -389,6 +402,11 @@ public final class AnalyzeSaturationMutagenesis extends GATKTool {
             writer.write(sep);
             writer.write(codonVariationGroup.asHGVSString());
         }
+    }
+
+    @VisibleForTesting static String silentHGVS( final int codonId, final int[] refCodonValues ) {
+        return "p.(" + CodonVariationGroup.toHGVSAA(codonTranslation.charAt(refCodonValues[codonId]))
+                + (codonId + 1) + "=)";
     }
 
     // does the variation describe a "silent" mutation that doesn't cause a change in the amino acid?
@@ -1080,6 +1098,53 @@ public final class AnalyzeSaturationMutagenesis extends GATKTool {
 
         // translate the group into standard nomenclature
         public String asHGVSString() {
+            return legacyHgvsOutput ? asHGVSStringLegacy() : asHGVSStringCompliant();
+        }
+
+        private String asHGVSStringCompliant() {
+            // HGVS forbids describing Met1 changes as simple substitutions: consequence is unknown
+            if ( startingCodon == 0 && endingCodon == 0 && subCount > 0 && delCount == 0 && insCount == 0 ) {
+                return "p.(Met1?)";
+            }
+            final String alts = altCalls.toString();
+            // all protein-level consequences from this tool are predicted (derived from codon changes,
+            // not experimentally verified at the protein level), so wrap in parentheses per HGVS
+            final StringBuilder sb = new StringBuilder("p.(");
+            if ( isFrameShift && !alts.isEmpty() ) {
+                sb.append(toHGVSAA(codonTranslation.charAt(refCodonValues[startingCodon]))).append(startingCodon + 1);
+                sb.append(toHGVSAA(alts.charAt(0)));
+                sb.append("fs*");
+                if ( alts.charAt(alts.length() - 1) == 'X' ) sb.append(endingCodon - startingCodon + 1);
+                else sb.append('?');
+            } else {
+                if ( insCount != 0 && delCount == 0 && subCount == 0 ) {
+                    startingCodon -= 1;
+                }
+                sb.append(toHGVSAA(codonTranslation.charAt(refCodonValues[startingCodon]))).append(startingCodon + 1);
+                if ( startingCodon != endingCodon ) {
+                    sb.append('_').append(toHGVSAA(codonTranslation.charAt(refCodonValues[endingCodon]))).append(endingCodon + 1);
+                }
+                if ( subCount == 0 && insCount == 0 ) {
+                    sb.append("del");
+                } else if ( subCount == 0 && delCount == 0 ) {
+                    sb.append("ins");
+                } else if ( subCount + delCount + insCount > 1 ) {
+                    sb.append("delins");
+                }
+                for ( int i = 0; i < alts.length(); i++ ) {
+                    sb.append(toHGVSAA(alts.charAt(i)));
+                }
+                // C-terminal extension: reference stop codon mutated to sense codon
+                if ( subCount > 0 && delCount == 0 && insCount == 0 &&
+                        codonTranslation.charAt(refCodonValues[endingCodon]) == 'X' ) {
+                    sb.append("ext*?");
+                }
+            }
+            sb.append(')');
+            return sb.toString();
+        }
+
+        private String asHGVSStringLegacy() {
             final String alts = altCalls.toString();
             final StringBuilder sb = new StringBuilder();
             if ( isFrameShift && !alts.isEmpty() ) {
@@ -1092,13 +1157,10 @@ public final class AnalyzeSaturationMutagenesis extends GATKTool {
                     else sb.append('?');
                 }
             } else {
-                // pure inserts need to have the starting codon fixed up
                 if ( insCount != 0 && delCount == 0 && subCount == 0 ) {
                     startingCodon -= 1;
                 }
                 sb.append(codonTranslation.charAt(refCodonValues[startingCodon])).append(startingCodon + 1);
-
-                // suppress printing range and type when there is a single variation
                 if ( startingCodon != endingCodon ) {
                     sb.append('_').append(codonTranslation.charAt(refCodonValues[endingCodon])).append(endingCodon + 1);
                 }
@@ -1112,6 +1174,26 @@ public final class AnalyzeSaturationMutagenesis extends GATKTool {
                 sb.append(alts);
             }
             return sb.toString();
+        }
+
+        private static final Map<Character, String> AA_THREE_LETTER_MAP;
+        static {
+            AA_THREE_LETTER_MAP = new HashMap<>();
+            AA_THREE_LETTER_MAP.put('A', "Ala"); AA_THREE_LETTER_MAP.put('C', "Cys");
+            AA_THREE_LETTER_MAP.put('D', "Asp"); AA_THREE_LETTER_MAP.put('E', "Glu");
+            AA_THREE_LETTER_MAP.put('F', "Phe"); AA_THREE_LETTER_MAP.put('G', "Gly");
+            AA_THREE_LETTER_MAP.put('H', "His"); AA_THREE_LETTER_MAP.put('I', "Ile");
+            AA_THREE_LETTER_MAP.put('K', "Lys"); AA_THREE_LETTER_MAP.put('L', "Leu");
+            AA_THREE_LETTER_MAP.put('M', "Met"); AA_THREE_LETTER_MAP.put('N', "Asn");
+            AA_THREE_LETTER_MAP.put('P', "Pro"); AA_THREE_LETTER_MAP.put('Q', "Gln");
+            AA_THREE_LETTER_MAP.put('R', "Arg"); AA_THREE_LETTER_MAP.put('S', "Ser");
+            AA_THREE_LETTER_MAP.put('T', "Thr"); AA_THREE_LETTER_MAP.put('V', "Val");
+            AA_THREE_LETTER_MAP.put('W', "Trp"); AA_THREE_LETTER_MAP.put('X', "Ter");
+            AA_THREE_LETTER_MAP.put('Y', "Tyr");
+        }
+
+        static String toHGVSAA(final char singleLetterAA) {
+            return AA_THREE_LETTER_MAP.get(singleLetterAA);
         }
     }
 
