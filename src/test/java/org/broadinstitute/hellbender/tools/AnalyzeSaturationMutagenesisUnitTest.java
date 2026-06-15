@@ -491,7 +491,9 @@ public class AnalyzeSaturationMutagenesisUnitTest extends GATKBaseTest {
 
     @Test
     public void testPairedApplication() {
-        final byte[] longRefSeq = "TTTTTTTTTTAAAAAAAAAACCCCCCCCCCCCCCCTTTTTTTTTTGGGGGGGGGGCCCCCCCCCC".getBytes();
+        // ORF "5-25" = positions 4-24 (0-based); embed ATG at 4-6 and TAA stop at 22-24 to suppress ORF warnings.
+        // SNVs in this test reference positions 10,20,30,35,45,55 — none overlap the embedded codons.
+        final byte[] longRefSeq = "TTTTATGTTTAAAAAAAAAACCTAACCCCCCCCCCTTTTTTTTTTGGGGGGGGGGCCCCCCCCCC".getBytes();
         reference = new Reference(longRefSeq);
         codonTracker = new CodonTracker("5-25", longRefSeq, logger);
 
@@ -638,5 +640,145 @@ public class AnalyzeSaturationMutagenesisUnitTest extends GATKBaseTest {
                 bases, quals, "4M6S");
         read8.setAttribute("SA", "0,13,+,5S5M,60,0;");
         Assert.assertEquals(AnalyzeSaturationMutagenesis.ReadReport.findLargeDeletions(read8).toString(), "4M7D6M");
+    }
+
+    @Test
+    public void testToHGVSAA() {
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('A'), "Ala");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('C'), "Cys");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('D'), "Asp");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('E'), "Glu");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('F'), "Phe");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('G'), "Gly");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('H'), "His");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('I'), "Ile");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('K'), "Lys");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('L'), "Leu");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('M'), "Met");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('N'), "Asn");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('P'), "Pro");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('Q'), "Gln");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('R'), "Arg");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('S'), "Ser");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('T'), "Thr");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('V'), "Val");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('W'), "Trp");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('X'), "Ter");
+        Assert.assertEquals(CodonVariationGroup.toHGVSAA('Y'), "Tyr");
+    }
+
+    // ORF in the test tracker: codon 0 = ATG (Met, value 14),
+    //                          codon 1 = CTC (Leu, value 29),
+    //                          codon 2 = TAG (Ter/stop, value 50)
+    @Test
+    public void testHGVSStringLegacy() {
+        legacyHgvsOutput = true;
+        final int[] ref = localCodonTracker.getRefCodonValues();
+
+        // single substitution
+        CodonVariationGroup g = new CodonVariationGroup(ref, CodonVariation.createModification(0, 0));
+        Assert.assertEquals(g.asHGVSString(), "M1K");
+
+        // substitution to stop
+        g = new CodonVariationGroup(ref, CodonVariation.createModification(0, 48));
+        Assert.assertEquals(g.asHGVSString(), "M1X");
+
+        // single deletion
+        g = new CodonVariationGroup(ref, CodonVariation.createDeletion(0));
+        Assert.assertEquals(g.asHGVSString(), "M1del");
+
+        // range deletion
+        g = new CodonVariationGroup(ref, CodonVariation.createDeletion(0));
+        g.addVariation(CodonVariation.createDeletion(1));
+        Assert.assertEquals(g.asHGVSString(), "M1_L2del");
+
+        // insertion (between codons 0 and 1)
+        g = new CodonVariationGroup(ref, CodonVariation.createInsertion(1, 0));
+        Assert.assertEquals(g.asHGVSString(), "M1_L2insK");
+
+        // delins (two adjacent substitutions)
+        g = new CodonVariationGroup(ref, CodonVariation.createModification(0, 0));
+        g.addVariation(CodonVariation.createModification(1, 0));
+        Assert.assertEquals(g.asHGVSString(), "M1_L2insdelKK");
+
+        // frameshift reaching a stop — len > 1 so fs* is printed
+        g = new CodonVariationGroup(ref, CodonVariation.createFrameshift(0));
+        g.addVariation(CodonVariation.createModification(1, 0));   // Leu→Lys at codon 1
+        g.addVariation(CodonVariation.createModification(2, 50));  // synonymous stop keeps codon 2 as Ter
+        Assert.assertEquals(g.asHGVSString(), "L2Kfs*2");
+
+        // single-codon frameshift: legacy omits fs* when len == 1
+        g = new CodonVariationGroup(ref, CodonVariation.createFrameshift(0));
+        g.addVariation(CodonVariation.createModification(0, 0));   // Met→Lys at codon 0
+        Assert.assertEquals(g.asHGVSString(), "M1K");
+    }
+
+    @Test
+    public void testHGVSStringCompliant() {
+        legacyHgvsOutput = false;
+        final int[] ref = localCodonTracker.getRefCodonValues();
+
+        // single substitution at codon 1 (Leu→Lys) — predicted, so parentheses
+        // (codon 0 = Met is special-cased to p.(Met1?) regardless of variant; test that separately below)
+        CodonVariationGroup g = new CodonVariationGroup(ref, CodonVariation.createModification(1, 0));
+        Assert.assertEquals(g.asHGVSString(), "p.(Leu2Lys)");
+
+        // substitution to stop (nonsense) at codon 1 (Leu→Ter)
+        g = new CodonVariationGroup(ref, CodonVariation.createModification(1, 48));
+        Assert.assertEquals(g.asHGVSString(), "p.(Leu2Ter)");
+
+        // single deletion
+        g = new CodonVariationGroup(ref, CodonVariation.createDeletion(0));
+        Assert.assertEquals(g.asHGVSString(), "p.(Met1del)");
+
+        // range deletion
+        g = new CodonVariationGroup(ref, CodonVariation.createDeletion(0));
+        g.addVariation(CodonVariation.createDeletion(1));
+        Assert.assertEquals(g.asHGVSString(), "p.(Met1_Leu2del)");
+
+        // insertion (between codons 0 and 1)
+        g = new CodonVariationGroup(ref, CodonVariation.createInsertion(1, 0));
+        Assert.assertEquals(g.asHGVSString(), "p.(Met1_Leu2insLys)");
+
+        // delins (two adjacent substitutions)
+        g = new CodonVariationGroup(ref, CodonVariation.createModification(0, 0));
+        g.addVariation(CodonVariation.createModification(1, 0));
+        Assert.assertEquals(g.asHGVSString(), "p.(Met1_Leu2delinsLysLys)");
+
+        // delins (deletion of two codons + insertion at next codon boundary)
+        // encodeSNVsAsCodons attributes the insertion to codon 2 (one past the last deleted codon);
+        // the displayed range must cover only the deleted span Met1_Leu2, not Ter3
+        g = new CodonVariationGroup(ref, CodonVariation.createDeletion(0));
+        g.addVariation(CodonVariation.createDeletion(1));
+        g.addVariation(CodonVariation.createInsertion(2, 0));  // codon value 0 = Lys, attributed to codon 2
+        Assert.assertEquals(g.asHGVSString(), "p.(Met1_Leu2delinsLys)");
+
+        // frameshift reaching a stop
+        g = new CodonVariationGroup(ref, CodonVariation.createFrameshift(0));
+        g.addVariation(CodonVariation.createModification(1, 0));   // Leu→Lys at codon 1
+        g.addVariation(CodonVariation.createModification(2, 50));  // synonymous stop keeps codon 2 as Ter
+        Assert.assertEquals(g.asHGVSString(), "p.(Leu2Lysfs*2)");
+
+        // single-codon frameshift: compliant always includes fs*?
+        g = new CodonVariationGroup(ref, CodonVariation.createFrameshift(0));
+        g.addVariation(CodonVariation.createModification(0, 0));   // Met→Lys at codon 0
+        Assert.assertEquals(g.asHGVSString(), "p.(Met1Lysfs*?)");
+
+        // C-terminal extension: stop codon (codon 2, Ter) mutated to sense codon (Lys)
+        g = new CodonVariationGroup(ref, CodonVariation.createModification(2, 0));
+        Assert.assertEquals(g.asHGVSString(), "p.(Ter3Lysext*?)");
+
+        // Met1 substitution: unknown consequence — p.(Met1?)
+        g = new CodonVariationGroup(ref, CodonVariation.createModification(0, 8));  // Met→Arg
+        Assert.assertEquals(g.asHGVSString(), "p.(Met1?)");
+    }
+
+    @Test
+    public void testSilentHGVS() {
+        // silentHGVS produces p.(AAN=) for any codon position
+        // test ORF codons: 0=Met(14), 1=Leu(29), 2=stop(50)
+        final int[] ref = localCodonTracker.getRefCodonValues();
+        Assert.assertEquals(silentHGVS(0, ref), "p.(Met1=)");
+        Assert.assertEquals(silentHGVS(1, ref), "p.(Leu2=)");
     }
 }

@@ -16,6 +16,7 @@ import org.broadinstitute.hellbender.engine.ReferenceDataSource;
 import org.broadinstitute.hellbender.engine.filters.ReadFilterLibrary;
 import org.broadinstitute.hellbender.exceptions.GATKException;
 import org.broadinstitute.hellbender.exceptions.UserException;
+import org.broadinstitute.hellbender.tools.funcotator.AminoAcid;
 import org.broadinstitute.hellbender.utils.collections.HopscotchMap;
 import org.broadinstitute.hellbender.utils.SimpleInterval;
 import org.broadinstitute.hellbender.utils.Tail;
@@ -1102,8 +1103,9 @@ public final class AnalyzeSaturationMutagenesis extends GATKTool {
         }
 
         private String asHGVSStringCompliant() {
-            // HGVS forbids describing Met1 changes as simple substitutions: consequence is unknown
-            if ( startingCodon == 0 && endingCodon == 0 && subCount > 0 && delCount == 0 && insCount == 0 ) {
+            // HGVS forbids describing Met1 simple substitutions: consequence is unknown.
+            // Frameshifts at Met1 are described normally because the shifted-frame consequence is specific.
+            if ( !isFrameShift && startingCodon == 0 && endingCodon == 0 && subCount > 0 && delCount == 0 && insCount == 0 ) {
                 return "p.(Met1?)";
             }
             final String alts = altCalls.toString();
@@ -1119,10 +1121,31 @@ public final class AnalyzeSaturationMutagenesis extends GATKTool {
             } else {
                 if ( insCount != 0 && delCount == 0 && subCount == 0 ) {
                     startingCodon -= 1;
+                    // HGVS: if inserted AAs match the immediately upstream residues, it's a duplication
+                    boolean isDup = startingCodon >= 0;
+                    for ( int i = 0; i < alts.length() && isDup; i++ ) {
+                        final int refIdx = startingCodon + i;
+                        if ( refIdx >= refCodonValues.length ||
+                                alts.charAt(i) != codonTranslation.charAt(refCodonValues[refIdx]) ) {
+                            isDup = false;
+                        }
+                    }
+                    if ( isDup ) {
+                        sb.append(toHGVSAA(codonTranslation.charAt(refCodonValues[startingCodon]))).append(startingCodon + 1);
+                        if ( alts.length() > 1 ) {
+                            final int dupEnd = startingCodon + alts.length() - 1;
+                            sb.append('_').append(toHGVSAA(codonTranslation.charAt(refCodonValues[dupEnd]))).append(dupEnd + 1);
+                        }
+                        sb.append("dup)");
+                        return sb.toString();
+                    }
                 }
                 sb.append(toHGVSAA(codonTranslation.charAt(refCodonValues[startingCodon]))).append(startingCodon + 1);
-                if ( startingCodon != endingCodon ) {
-                    sb.append('_').append(toHGVSAA(codonTranslation.charAt(refCodonValues[endingCodon]))).append(endingCodon + 1);
+                // for delins, insertions are attributed one codon past the last deleted codon by encodeSNVsAsCodons;
+                // the displayed range must cover only the deleted span, not the insertion's attributed codon
+                final int rangeEndCodon = (delCount > 0 && insCount > 0) ? startingCodon + delCount - 1 : endingCodon;
+                if ( startingCodon != rangeEndCodon ) {
+                    sb.append('_').append(toHGVSAA(codonTranslation.charAt(refCodonValues[rangeEndCodon]))).append(rangeEndCodon + 1);
                 }
                 if ( subCount == 0 && insCount == 0 ) {
                     sb.append("del");
@@ -1176,20 +1199,18 @@ public final class AnalyzeSaturationMutagenesis extends GATKTool {
             return sb.toString();
         }
 
+        // Maps our codon-translation single-letter codes to HGVS three-letter codes.
+        // Built from AminoAcid enum; stop codon mapped from our sentinel 'X' to HGVS "Ter".
         private static final Map<Character, String> AA_THREE_LETTER_MAP;
         static {
             AA_THREE_LETTER_MAP = new HashMap<>();
-            AA_THREE_LETTER_MAP.put('A', "Ala"); AA_THREE_LETTER_MAP.put('C', "Cys");
-            AA_THREE_LETTER_MAP.put('D', "Asp"); AA_THREE_LETTER_MAP.put('E', "Glu");
-            AA_THREE_LETTER_MAP.put('F', "Phe"); AA_THREE_LETTER_MAP.put('G', "Gly");
-            AA_THREE_LETTER_MAP.put('H', "His"); AA_THREE_LETTER_MAP.put('I', "Ile");
-            AA_THREE_LETTER_MAP.put('K', "Lys"); AA_THREE_LETTER_MAP.put('L', "Leu");
-            AA_THREE_LETTER_MAP.put('M', "Met"); AA_THREE_LETTER_MAP.put('N', "Asn");
-            AA_THREE_LETTER_MAP.put('P', "Pro"); AA_THREE_LETTER_MAP.put('Q', "Gln");
-            AA_THREE_LETTER_MAP.put('R', "Arg"); AA_THREE_LETTER_MAP.put('S', "Ser");
-            AA_THREE_LETTER_MAP.put('T', "Thr"); AA_THREE_LETTER_MAP.put('V', "Val");
-            AA_THREE_LETTER_MAP.put('W', "Trp"); AA_THREE_LETTER_MAP.put('X', "Ter");
-            AA_THREE_LETTER_MAP.put('Y', "Tyr");
+            for ( final AminoAcid aa : AminoAcid.values() ) {
+                final String letter = aa.getLetter();
+                if ( letter.length() == 1 && !aa.isStop() ) {
+                    AA_THREE_LETTER_MAP.put(letter.charAt(0), aa.getCode());
+                }
+            }
+            AA_THREE_LETTER_MAP.put('X', "Ter"); // our codon-translation stop sentinel → HGVS Ter
         }
 
         static String toHGVSAA(final char singleLetterAA) {
